@@ -1,0 +1,6 @@
+{
+ "_licence": "GPL-3.0-or-later: Blender Python code (bpy) the pass list sends to a Blender session; part of render-box-blender",
+ "move_x": "import bpy\nbpy.data.objects['Cube'].location.x += {by}",
+ "move_z": "import bpy\nbpy.data.objects['Cube'].location.z += {by}",
+ "move_y_then_wait": "import bpy, time\nbpy.data.objects['Cube'].location.y += {by}\ntime.sleep({seconds})"
+}
