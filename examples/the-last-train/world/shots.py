@@ -19,8 +19,8 @@ def watch(f, x):
     return 42.0 * math.tanh((tgt - x) / 4.0)
 
 
-def mst(f):
-    """The rat's state at frame f, in the units mouse.py reads (degrees, millimetres)."""
+def mst0(f):
+    """The rat's state at frame f, in the units mouse.py reads (degrees, millimetres), before its paws."""
     x, y, z, act = ratp(f)
     t = f / 24.0
     s = dict(t=t, sniff=0.5, tail=(12, 2.0, 1.0), breath=11.0, p=(x, y, z))
@@ -30,7 +30,7 @@ def mst(f):
                  yaw=key([(1, 0), (30, 4), (34, 28)], f), ear=key([(30, 0), (34, 0.6)], f))
     elif act == 'walk':     # out from under the bench and over to the edge
         h, sp = heading(f)
-        s.update(dir=key([(40, 10), (46, h)], f) if f < 46 else h, pitch=-4, stretch=2, sniff=0.6, **gait(t, 34, 7, 4))
+        s.update(dir=key([(40, 10), (46, h)], f) if f < 46 else h, pitch=-4, stretch=2, sniff=0.6)
     elif act == 'wait':     # at the worn place on the edge, watching the train in
         wy = watch(f, x)
         s.update(dir=key([(88, -134), (100, -90)], f), yaw=wy, pitch=key([(90, -6), (110, 4)], f),
@@ -39,10 +39,7 @@ def mst(f):
         if f > F_OPEN - 6:   # the door is open: crouched to go
             s.update(crouch=4 * sm(F_OPEN - 6, F_OPEN + 4, f), stretch=3 * sm(F_OPEN, F_OPEN + 8, f), pitch=8)
     elif act == 'dash':     # along the edge to the door the train stopped at
-        b = abs(math.sin(t * 26.0))
-        s.update(dir=-180, yaw=0, pitch=-6, stretch=3 + 2 * math.sin(t * 52), ear=0.7, sniff=0, tail=(5, 9, 3.5),
-                 slope=6 * math.sin(t * 52), **gait(t, 52, 10, 6))
-        s['p'] = (x, y, z + 0.012 * b)
+        s.update(dir=-180, yaw=0, pitch=-6, stretch=3, ear=0.7, sniff=0, tail=(5, 9, 3.5))
     elif act == 'stop':     # too late: at the shut door, up on its hind legs; then it watches the train go
         s.update(dir=key([(F_REACH, -180), (F_REACH + 12, -128), (F_GO + 16, -128), (F_GO + 40, -158)], f),
                  up=30 * sm(F_REACH + 2, F_REACH + 14, f) * (1 - sm(F_GO, F_GO + 18, f)),
@@ -53,6 +50,12 @@ def mst(f):
     elif act == 'jump':     # over the gap and in
         u = sm(F_REACH, F_REACH + RAT['jump_s'] * 24, f)
         s.update(dir=-90, slope=mix(-32, 22, u), stretch=7 * math.sin(math.pi * u), crouch=4 * (1 - u), ear=0.5, sniff=0, tail=(4, 2, 6))
+        # the hind legs push it off and trail, the forelegs reach for the floor and take it first
+        fore = (key([(0, 2), (0.3, 8), (0.7, 9), (1, 3)], u), 0, key([(0, 0), (0.2, 4), (0.8, 2), (1, 0)], u),
+                key([(0, 0), (0.3, -10), (1, 0)], u))
+        hind = (key([(0, -4), (0.25, -9), (0.7, -8), (1, 0)], u), 0, key([(0, 0), (0.25, 0.5), (0.6, 4), (1, 0)], u),
+                key([(0, 0), (0.3, 25), (0.8, 10), (1, 0)], u))
+        s.update(fl=fore, fr=fore, hl=hind, hr=hind)
     else:                   # aboard: it shakes the rain off, turns to the doors, and sits as the train takes it home
         g_ = sm(F_REACH + 14, F_REACH + 18, f) * (1 - sm(F_REACH + 34, F_REACH + 40, f))
         s.update(dir=key([(F_REACH + 12, -90), (F_REACH + 44, -90), (F_REACH + 66, 90)], f),
@@ -65,7 +68,25 @@ def mst(f):
 HAIR = {1: 60000, 2: 130000, 3: 30000, 4: 130000, 5: 110000, 6: 120000, 7: 100000, 8: 110000, 9: 120000}[SHOT]
 if SHOT == 8 and ABOARD:
     HAIR = 0   # the rat is inside, on the floor, out of sight
-MOU = Mouse('rat', 2.4, HAIR, 3, (0.78, 0.74, 0.7)) if HAIR else None
+MOU = Mouse('rat', 2.4, HAIR, 3, (0.22, 0.25, 0.36)) if HAIR else None
+
+
+def ground(f):
+    """Where the rat's paws carry it: aboard and moving, the train carries it, not its paws."""
+    s = mst0(f)
+    x, y, z, act = ratp(f)
+    if act == 'aboard' and f > F_GO:
+        x -= front(f) - BK['x_stop']
+    return x, y, s['dir'], act != 'jump'
+
+
+STEP = Steps(ground, A - 3, B + 3, 2.4, 1.0) if MOU else None
+
+
+def mst(f):
+    """The rat's state at frame f with its paws: each one set down and lifted in time with the ground it covers."""
+    s = mst0(f)
+    return stepping(s, STEP.at(f)) if STEP and ratp(f)[3] != 'jump' else s
 
 
 # ------------------------------------------------------------------ cameras: position, aim, lens, f-stop, focus point

@@ -18,8 +18,8 @@ def lime_s(f):
     return float((p[0] - h.x) * math.cos(yaw) + (p[1] - h.y) * math.sin(yaw)) / math.cos(tilt)
 
 
-def big(f):
-    """The big mouse."""
+def big0(f):
+    """The big mouse, before its paws."""
     t = f / 24.0
     b = dict(t=t, sniff=0.5, tail=(13, 2.0, 1.0))
     if SHOT == 1:
@@ -37,7 +37,7 @@ def big(f):
         x, y, d = key(path, f)
         x2, y2, _ = key(path, f + 1)
         sp = math.hypot(x2 - x, y2 - y)
-        b.update(p=(x, y, 0), dir=d, **(gait(t, 46, 7, 4) if sp > 0.002 else (gait(t, 12, 3, 2) if sp > 0.0003 else {})))
+        b.update(p=(x, y, 0), dir=d)
         b.update(
             sniff=1.0 if sp < 0.002 else 0.2,
             pitch=key([(16, 0), (22, 16), (33, 10), (41, -2), (47, 18), (55, 8), (72, -6), (88, 4), (94, 8)], f),
@@ -117,10 +117,8 @@ def big(f):
     elif SHOT == 9:
         x = -0.41 + (f - 301) * 0.0200
         b.update(
-            p=(x, -0.222 + 0.004 * math.sin(f * 0.5), 0.004 * abs(math.sin(f * 0.9))),
+            p=(x, -0.222 + 0.004 * math.sin(f * 0.5), 0),
             dir=4 * math.cos(f * 0.5),
-            slope=5 * math.sin(f * 0.9),
-            **gait(t, 44, 8, 5),
         )
         b['tail'] = (16, 9, 9)
     elif SHOT == 11:
@@ -155,7 +153,6 @@ def big(f):
             slope=-10 * math.cos(math.pi * min(1.0, max(0.0, (px + 0.17 - x) / 0.13))) * (hop > 0.01),
             pitch=key([(492, 0), (510, -6)], f),
             sniff=1,
-            **(gait(t, 46, 8, 4) if f < 508 else {}),
         )
     elif MORN:
         n = 0.5 + 0.5 * math.sin(t * 22)
@@ -243,6 +240,21 @@ HB = {
 HS = {12: 200000, 13: 100000, 14: 70000, 17: 40000, 18: 130000}.get(SHOT, 0)
 BIGM = Mouse('big', 1.0, HB, 1) if HB else None
 SMALL = Mouse('small', 0.70, HS, 5, (1.18, 1.10, 1.02)) if HS else None
+
+
+def ground(f):
+    """Where the big mouse's paws carry it; off the ground in the hop over the domino line."""
+    b = big0(f)
+    return b['p'][0], b['p'][1], b['dir'], b['p'][2] < 0.002
+
+
+STEP = Steps(ground, A - 3, B + 3, 1.0, 1.0) if BIGM and SHOT in (1, 9, 16) else None
+
+
+def big(f):
+    """The big mouse with its paws: each one set down and lifted in time with the ground it covers."""
+    b = big0(f)
+    return stepping(b, STEP.at(f)) if STEP and b else b
 
 
 # ------------------------------------------------------------------ camera: position, aim, lens, f-stop, focus point
