@@ -7,18 +7,16 @@ SIT = (0.002, -0.078, 0.0)  # sat down with its back to the jar, facing the dish
 EAST = (-0.056, -0.070, 0.0)  # at the dish from the jar's side
 
 
-def walk(path, f, rate=46):
-    """path: [(frame, (x, y, dir))]; returns position, direction and feet for a run or a creep."""
+def walk(path, f):
+    """path: [(frame, (x, y, dir))]; returns position and direction (the paws come from Steps) and the speed."""
     x, y, d = key(path, f)
     x2, y2, _ = key(path, f + 1)
     sp = math.hypot(x2 - x, y2 - y)
-    t = f / 24.0
-    feet = gait(t, rate, 7, 4) if sp > 0.002 else (gait(t, 14, 3, 2) if sp > 0.0004 else {})
-    return dict(p=(x, y, 0.0), dir=d, **feet), sp
+    return dict(p=(x, y, 0.0), dir=d), sp
 
 
-def mst(f):
-    """The mouse's state at frame f, in the units mouse.py reads (degrees, millimetres)."""
+def mst0(f):
+    """The mouse's state at frame f, in the units mouse.py reads (degrees, millimetres), before its paws."""
     t = f / 24.0
     b = dict(t=t, sniff=0.4, tail=(12, 2.0, 1.0), breath=11.0)
     if SHOT == 1:
@@ -94,7 +92,6 @@ def mst(f):
                 (336, (SIT[0], SIT[1], 200)),
             ],
             f,
-            18,
         )
         b.update(
             b2,
@@ -185,6 +182,20 @@ HAIR = {1: 140000, 3: 220000, 4: 90000, 5: 120000, 6: 160000, 7: 140000, 8: 1100
     SHOT, 0
 )
 MOU = Mouse('mouse', 1.0, HAIR, 1, (1.06, 1.0, 0.94)) if HAIR else None
+
+
+def ground(f):
+    m = mst0(f)
+    return (m['p'][0], m['p'][1], m['dir'], True) if m else (0.0, 0.0, 0.0, True)
+
+
+STEP = Steps(ground, A - 3, B + 3, 1.0, 1.0) if MOU else None
+
+
+def mst(f):
+    """The mouse's state at frame f with its paws: each one set down and lifted in time with the ground it covers."""
+    m = mst0(f)
+    return stepping(m, STEP.at(f)) if m and STEP else m
 # ------------------------------------------------------------------ camera: position, aim, lens, f-stop, focus point
 CRK_P = J + CD * JR + Vector((0, 0, 0.088))
 
