@@ -14,6 +14,10 @@
   ``{"seq", "ok": false, "error", "fatal"}``. A range of more than ``max_frames`` frames (the call's output slots)
   renders nothing and answers ``OUTPUT_SLOTS_EXCEEDED``. ``fatal`` is true when the render ran on the wrong
   device (``BLENDER_GPU_UNAVAILABLE``): the server ends the session rather than keep a cache that renders wrong;
+- with ``"script": <path>`` beside the patch (a warm state's ``blender.render`` call with a script; Scripts below) the
+  file runs first, as ``blender --python <script>`` runs it in a one-shot render, then the patch, the render and the
+  restore, and then the scene is reset; the answer may carry ``"retire": <reason>``, after which the server ends the
+  state;
 - ``{"seq", "exec", "out", "reload"?}`` first reloads every image and library whose file is one of ``reload`` (the
   world files the server just wrote into the project; ``reload_files``), named in the answer's ``reloaded``, then
   runs the Python text against the live scene with ``bpy`` in its globals, its stdout and
@@ -25,9 +29,27 @@
   setting the caller never made;
 - ``{"quit": true}``, or the socket closing, ends Blender.
 
+Every answer to a render, ``exec`` or ``save`` carries ``"facts"``: the scene's facts (``blender_facts.collect``,
+``render.scene_facts.v1``: objects, materials, missing textures and libraries, unapplied scale, closed meshes'
+signed volumes, bounds, cameras and lights), read after the render and before its patch is undone, after an
+``exec`` ran, or as a ``save`` wrote the scene. ``session_server`` judges them (``scene_facts``) into the call's
+``metrics.json``, so the call's record names what is wrong with the scene. Collecting them never fails a call: an
+error is ``{"error": ...}`` in their place, and a worker without ``blender_facts.py`` sends none.
+
 Kernels, shaders, the BVH and the loaded textures stay in this process between calls; nothing a patch changed survives
 its call, so a session render equals the one-shot render of the same file and patch, until an ``exec`` changes the
 scene on purpose (``save`` then hands back the file that reproduces it).
+
+**Scripts** (8 Dec 2026). A one-shot ``blender.render`` with a script starts Blender, loads the file and runs the
+script before the scene rule; a warm state skips the start and the load. The script runs with ``__name__`` ``"__main__"``
+and its own ``__file__``; a ``SystemExit`` is the call's failure, as its exit code fails a one-shot render. After the
+render, whatever happened, ``Reset.after`` loads the state's file again (``open_mainfile``, no UI, no autoexec), turns
+persistent data back on, removes the app handlers, ``sys.path`` entries and working directory the script left, and
+answers ``retire`` when the file could not be loaded again, after ``RECYCLE_CALLS`` scripted calls, or when this
+process has grown ``RECYCLE_GROWTH_BYTES`` since its hello. What a reload does not undo (modules the script imported,
+classes it registered, timers, preferences, a child process it left running) stays in this process until it retires;
+the engine shares a state only between its tenant's calls in one scope (``dispatcher._state_place``). The reload drops
+the scene Cycles held, so a scripted call saves Blender's start and its compiled kernels, not the scene's sync.
 
 **Persistent data.** Without ``scene.render.use_persistent_data`` Cycles frees its render session after every render
 and the next call rebuilds the scene: the sync, the BVH, the image upload. A held session and a warm state (both run
@@ -56,6 +78,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import blender_scene  # noqa: E402
 
 
+def facts_of(bpy) -> dict:
+    """The live scene's facts, or ``{"error"}``; never raises (module docstring)."""
+    try:
+        import blender_facts  # noqa: PLC0415 - beside this file; a worker baked before it sends no facts
+
+        return blender_facts.collect(bpy)
+    except Exception as error:  # noqa: BLE001 - facts are evidence beside the answer, never the answer
+        return {"error": f"{type(error).__name__}: {str(error)[:300]}"}
+
+
 def _arguments(argv: list[str]) -> tuple[str, str]:
     tail = argv[argv.index("--") + 1:] if "--" in argv else []
     values = dict(zip(tail[::2], tail[1::2]))
@@ -73,8 +105,69 @@ def hold_render_data(bpy) -> bool:
     return own
 
 
+#: A state that ran this many scripted calls, or whose process grew this much since its hello, retires (Scripts).
+RECYCLE_CALLS = 50
+RECYCLE_GROWTH_BYTES = 2 * 1024 ** 3
+
+
+def run_script(path: str) -> None:
+    """The caller's script on the live scene, as ``blender --python <path>`` runs it; ``SystemExit`` is a failure."""
+    with open(path, "rb") as handle:
+        code = compile(handle.read(), path, "exec")
+    try:
+        exec(code, {"__name__": "__main__", "__file__": path, "__builtins__": __builtins__})  # noqa: S102 - the caller's script, as a one-shot render runs it
+    except SystemExit as stop:
+        raise RuntimeError(f"the script exited {stop.code}") from None
+
+
+def resident_bytes() -> int:
+    """This process's resident memory (Linux ``/proc``); 0 where there is none."""
+    try:
+        with open("/proc/self/statm") as handle:
+            return int(handle.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+class Reset:
+    """What a scripted call leaves is put back after it (module docstring, Scripts)."""
+
+    def __init__(self, bpy, file: str) -> None:
+        self.file, self.calls, self.base = file, 0, resident_bytes()
+        self.handlers = {name: list(value) for name, value in self._handler_lists(bpy)}
+        self.path, self.cwd = list(sys.path), os.getcwd()
+
+    @staticmethod
+    def _handler_lists(bpy):
+        handlers = getattr(bpy.app, "handlers", None)
+        for name in dir(handlers) if handlers is not None else ():
+            value = getattr(handlers, name, None)
+            if isinstance(value, list):
+                yield name, value
+
+    def after(self, bpy) -> dict:
+        """Reset the process for the next call: ``{}``, or ``{"retire": reason}``."""
+        self.calls += 1
+        try:
+            for name, value in self._handler_lists(bpy):
+                kept = self.handlers.get(name, [])
+                value[:] = [fn for fn in value if any(fn is k for k in kept)]
+            sys.path[:] = self.path
+            os.chdir(self.cwd)
+            bpy.ops.wm.open_mainfile(filepath=self.file, load_ui=False, use_scripts=False)
+            hold_render_data(bpy)
+        except Exception as error:  # noqa: BLE001 - a scene that cannot be put back is never rendered again
+            return {"retire": f"the scene could not be loaded again: {type(error).__name__}: {str(error)[:300]}"}
+        if self.calls >= RECYCLE_CALLS:
+            return {"retire": f"{self.calls} scripted calls"}
+        grown = resident_bytes() - self.base
+        if grown > RECYCLE_GROWTH_BYTES:
+            return {"retire": f"grew {grown // 1024 ** 2} MiB since it loaded"}
+        return {}
+
+
 def render_one(bpy, message: dict, compute: str) -> dict:
-    """One call: patch, render, restore. Never raises; the answer names any failure."""
+    """One call: the script if any, patch, render, restore. Never raises; the answer names any failure."""
     seq = message.get("seq")
     started = time.monotonic()
     try:
@@ -82,6 +175,8 @@ def render_one(bpy, message: dict, compute: str) -> dict:
         patch = blender_scene.validate_patch(message.get("patch") or {}, compute=compute, max_samples=max_samples)
         out = message["out"]
         os.makedirs(out, exist_ok=True)
+        if message.get("script"):
+            run_script(str(message["script"]))
         undo = blender_scene.apply(bpy, patch, compute, max_samples)
         try:
             scene = bpy.context.scene
@@ -95,13 +190,14 @@ def render_one(bpy, message: dict, compute: str) -> dict:
                                    f"{message.get('max_frames')} output slots")
             undo.set(scene.render, "filepath", os.path.join(out, "frame_####"))
             bpy.ops.render.render(animation=True)
+            facts = facts_of(bpy)   # the scene as it rendered, its patch still on
         finally:
             undo.restore()
         refusal = blender_scene.gpu_check(compute, engine)
         if refusal:
             return {"seq": seq, "ok": False, "error": refusal, "fatal": True}
         return {"seq": seq, "ok": True, "files": sorted(os.listdir(out)), "engine": engine,
-                "gpu": blender_scene.gpu_libraries(), "render_s": round(time.monotonic() - started, 3)}
+                "gpu": blender_scene.gpu_libraries(), "render_s": round(time.monotonic() - started, 3), "facts": facts}
     except Exception as error:  # noqa: BLE001 - every failure is this call's answer, and the scene was restored
         return {"seq": seq, "ok": False, "error": f"{type(error).__name__}: {str(error)[:1500]}", "fatal": False}
 
@@ -149,7 +245,8 @@ def exec_one(bpy, message: dict) -> dict:
             handle.write(buffer.getvalue().encode("utf-8", "replace")[-STDOUT_MAX_BYTES:])
         return {"seq": seq, "ok": True, "files": ["stdout.txt"], "exec_error": failure,
                 **({"reloaded": reloaded} if reloaded else {}),
-                "engine": bpy.context.scene.render.engine, "render_s": round(time.monotonic() - started, 3)}
+                "engine": bpy.context.scene.render.engine, "render_s": round(time.monotonic() - started, 3),
+                "facts": facts_of(bpy)}
     except Exception as error:  # noqa: BLE001 - the output could not be written
         return {"seq": seq, "ok": False, "error": f"{type(error).__name__}: {str(error)[:1500]}", "fatal": False}
 
@@ -174,7 +271,7 @@ def save_one(bpy, message: dict, file_persistent: bool = False) -> dict:
         finally:
             render.use_persistent_data = held
         return {"seq": seq, "ok": True, "files": ["scene.blend"], "engine": bpy.context.scene.render.engine,
-                "render_s": round(time.monotonic() - started, 3)}
+                "render_s": round(time.monotonic() - started, 3), "facts": facts_of(bpy)}
     except Exception as error:  # noqa: BLE001 - every failure is this call's answer
         return {"seq": seq, "ok": False, "error": f"{type(error).__name__}: {str(error)[:1500]}", "fatal": False}
 
@@ -195,6 +292,7 @@ def main() -> None:
         stream.flush()
 
     saved_persistent = hold_render_data(bpy)
+    reset = Reset(bpy, bpy.data.filepath)
     send({"hello": True, "blender": bpy.app.version_string, "file": bpy.data.filepath,
           "engine": bpy.context.scene.render.engine,
           "persistent_data": bool(bpy.context.scene.render.use_persistent_data)})
@@ -210,6 +308,9 @@ def main() -> None:
                 saved_persistent = bool(after)
         elif message.get("save"):
             send(save_one(bpy, message, saved_persistent))
+        elif message.get("script"):
+            answer = render_one(bpy, message, compute)
+            send({**answer, **reset.after(bpy)})   # put back before the answer: the next call meets the file as loaded
         else:
             send(render_one(bpy, message, compute))
     connection.close()
