@@ -155,7 +155,7 @@ def build_cars():
         if k == 0:   # car 5207: its number on the side by the rear door, and the tail lamps on its rear end
             tlabel('5207', 0.13, root, (CAR_L / 2 - 1.3, yp + 0.001, 1.92), 'y', TM_NUM)
             for s in (1, -1):
-                o = put('tail', rbox('tl', (0.03, 0.14, 0.09), 0.02, 3), (CAR_L / 2 + 0.035, s * 1.05, 1.05), m=TM_TAIL, parent=root)
+                put('tail', rbox('tl', (0.03, 0.14, 0.09), 0.02, 3), (CAR_L / 2 + 0.035, s * 1.05, 1.05), m=TM_TAIL, parent=root)
         if k == NCARS - 1:   # the front: headlamps, marker lamps, the destination in text only
             for s in (1, -1):
                 put('head', rbox('hl', (0.03, 0.20, 0.20), 0.09, 4), (-CAR_L / 2 - 0.035, s * 0.85, 0.95), m=TM_HEAD, parent=root)
