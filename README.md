@@ -1,6 +1,7 @@
 # Render Box: the Blender files
 
-These are [Render Box](https://github.com/enlightenanimation/render-box)'s own files that run inside Blender: the
+[Render Box](https://github.com/enlightenanimation/render-box) bridges discrete LLMs to the continuous visual world.
+These are its own files that run inside Blender: the
 engine's scene rule and session script, the example films' scene scripts, and two scripts the pass list and a skill
 send to Blender. They use Blender's Python API (`bpy`), so they are licensed **GPL-3.0-or-later** ([LICENSE](LICENSE)).
 Render Box itself is a separate repository under its own licence, and holds none of these files.
