@@ -188,6 +188,19 @@ class Figure:
                 self.meshes.append(obj)
         if not self.meshes:
             stop("FIGURE_INVALID", f"{path} holds no mesh: name human.build's .blend")
+        if self.armature is not None:
+            strays = sorted(o.name for o in dst.objects if o is not None and not self._of_rig(o))
+            if strays:
+                stop("FIGURE_INVALID", f"{path} holds {len(strays)} objects outside its rig, first {strays[0]} (a "
+                                       "figure from before human.build cleared Blender's startup scene: build it again)")
+
+    def _of_rig(self, obj) -> bool:
+        """Whether ``obj`` belongs to the figure: the rig, or an object the rig deforms or that hangs under one."""
+        while obj is not None:
+            if obj == self.armature or any(m.type == "ARMATURE" and m.object == self.armature for m in obj.modifiers):
+                return True
+            obj = obj.parent
+        return False
 
     def _proxy(self) -> None:
         body_h = self.height - 2 * HEAD_RADIUS
@@ -221,6 +234,18 @@ class Figure:
         return Vector(((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, hi.z - HEAD_RADIUS))
 
     def facing(self) -> Vector:
+        """Where the figure faces at the current frame. A rigged figure faces square to its hips' left-to-right line,
+        as posed (motion turns the body inside its root, so the root alone says nothing of it); a proxy faces its
+        root's -Y."""
+        if self.armature is not None:
+            bones = self.armature.pose.bones
+            for left, right in (("thigh_l", "thigh_r"), ("upperleg01.L", "upperleg01.R"), ("thigh.L", "thigh.R")):
+                if left in bones and right in bones:
+                    across = self.armature.matrix_world @ bones[left].head - self.armature.matrix_world @ bones[right].head
+                    forward = across.cross(Vector((0, 0, 1)))
+                    forward.z = 0
+                    if forward.length > 1e-6:
+                        return forward.normalized()
         forward = self.root.matrix_world.to_3x3() @ Vector((0, -1, 0))
         forward.z = 0
         return forward.normalized() if forward.length > 1e-9 else Vector((1, 0, 0))
@@ -523,15 +548,18 @@ def build_previs(doc, out: str, tier: str, render: str, samples: int, extra: set
         cams[shot["id"]] = cam
         marker = scene.timeline_markers.new(shot["id"], frame=shot["frame_in"])
         marker.camera = cam
-        on = shot["camera"]["focus_on"]
+        on, aim = shot["camera"]["focus_on"], shot["camera"].get("aim_on")
+        aspect = scene.render.resolution_x / scene.render.resolution_y
+
+        def where(name):
+            if name in figures:
+                return list(figures[name].eye())
+            if name in pieces:
+                return list(pieces[name].matrix_world.translation)
+            return None
         for f in range(shot["frame_in"], shot["frame_out"] + 1):
             scene.frame_set(f)
-            point = None
-            if on in figures:
-                point = list(figures[on].eye())
-            elif on in pieces:
-                point = list(pieces[on].matrix_world.translation)
-            state = previs.camera_at(shot["camera"], f, doc["fps"], point)
+            state = previs.camera_at(shot["camera"], f, doc["fps"], where(on), where(aim), aspect)
             cam.matrix_world = Matrix([state["matrix_world"][i * 4:i * 4 + 4] for i in range(4)])
             cam.keyframe_insert("location", frame=f)
             cam.keyframe_insert("rotation_euler", frame=f)

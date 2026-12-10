@@ -13,6 +13,11 @@ Writes ``<out>/<name>.blend`` (the working figure: base mesh with its modifiers,
 (``render.human_facts.v1``: height, joint count, which ARKit shape keys the body carries, the assets used, seconds).
 A body without all 52 keys stops the call with ``FACE_KEYS_MISSING`` after the report is written.
 
+``--factory-startup`` opens Blender's default scene (a 2 m cube, a camera and a light). They are removed before the
+figure is built, and the saved scene must hold only the figure: the base mesh, its rig and the rig's children. Any
+other object stops the call with ``SCENE_STRAY_OBJECT`` (the report lists them under ``stray_objects``), because
+``previs.render`` appends every object of the file and a stray cube renders over the figure.
+
 This file imports ``bpy``, so it is GPL-3.0-or-later and is exported to render-box-blender (``blender_repo/FILES``).
 """
 from __future__ import annotations
@@ -61,6 +66,23 @@ def find(asset_service, name: str, folder: str) -> str:
     return path
 
 
+def clear_startup_scene() -> None:
+    """Remove the factory startup scene's objects and their data, so the saved file holds only the figure."""
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj, do_unlink=True)
+    for blocks in (bpy.data.meshes, bpy.data.cameras, bpy.data.lights, bpy.data.materials):
+        for block in list(blocks):
+            if block.users == 0:
+                blocks.remove(block)
+
+
+def stray_objects(basemesh, rig, ObjectService) -> list[str]:
+    """The scene's objects that are not the figure: neither the base mesh, nor the rig, nor one of the rig's."""
+    figure = {basemesh.name, rig.name} | {c.name for c in ObjectService.get_list_of_children(rig)}
+    figure |= {c.name for c in ObjectService.get_list_of_children(basemesh)}
+    return sorted(obj.name for obj in bpy.context.scene.objects if obj.name not in figure)
+
+
 def build(cast: dict, out: str) -> dict:
     HumanService = service("humanservice", "HumanService")
     AssetService = service("assetservice", "AssetService")
@@ -70,6 +92,7 @@ def build(cast: dict, out: str) -> dict:
     if not FaceService.is_faceunits01_installed(force_recheck=True):
         stop("NOT_IN_IMAGE", "the faceunits01 targets (the 52 ARKit face units) are not in the assets pack")
     started = time.monotonic()
+    clear_startup_scene()
     macros = {**cast["body"], "race": dict(cast["ancestry"])}
     basemesh = HumanService.create_human(scale=0.1, feet_on_ground=True, macro_detail_dict=macros)
     basemesh.name = cast["name"]
@@ -104,6 +127,7 @@ def build(cast: dict, out: str) -> dict:
     bones = list(rig.data.bones)
     children = [c for c in ObjectService.get_list_of_children(rig) if c.type == "MESH"]
 
+    strays = stray_objects(basemesh, rig, ObjectService)
     blend = os.path.join(out, f"{cast['name']}.blend")
     bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(blend), compress=True)
 
@@ -124,7 +148,7 @@ def build(cast: dict, out: str) -> dict:
                    if export_basemesh.data.shape_keys else [])
     return {"schema": human_cast.FACTS_SCHEMA, "name": cast["name"], "cast": cast,
             "height_m": round(height, 4), "joints": len(bones), "deform_joints": sum(1 for b in bones if b.use_deform),
-            "rig": cast["rig"], "body_vertices": len(basemesh.data.vertices), "meshes": len(children) + 1,
+            "rig": cast["rig"], "stray_objects": strays, "body_vertices": len(basemesh.data.vertices), "meshes": len(children) + 1,
             "face": human_cast.face_facts(keys), "glb_face": human_cast.face_facts(export_keys),
             "outputs": [os.path.basename(blend), os.path.basename(glb), "report.json"],
             "blender": bpy.app.version_string, "built_s": round(built_s, 2),
@@ -146,6 +170,9 @@ def main() -> None:
     facts = build(cast, out)
     with open(os.path.join(out, "report.json"), "w", encoding="utf-8") as handle:
         json.dump(facts, handle, indent=1, sort_keys=True)
+    if facts["stray_objects"]:
+        stop("SCENE_STRAY_OBJECT", f"the figure's file holds {len(facts['stray_objects'])} objects that are not the "
+                                   f"figure, first {facts['stray_objects'][0]}")
     missing = facts["face"]["arkit_missing"] or facts["glb_face"]["arkit_missing"]
     if missing:
         stop("FACE_KEYS_MISSING", f"{len(missing)} of the 52 ARKit shape keys are missing, first {missing[0]}")
