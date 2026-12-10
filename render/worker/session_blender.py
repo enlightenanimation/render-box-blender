@@ -7,7 +7,10 @@
 - once the file is loaded it turns on Cycles' persistent data for the loaded scene (``hold_render_data``), then sends
   ``{"hello": true, "blender", "file", "engine", "persistent_data"}`` (the server times the start and the load, the
   cost a session pays once instead of on every call);
-- for each ``{"seq", "patch", "max_samples", "out", "max_frames"}`` it applies the checked patch and the device rule
+- for each ``{"seq", "patch", "max_samples", "out", "max_frames", "reload"?}`` it first reloads the images and
+  libraries whose file is one of ``reload`` (a world writer's render, as an ``exec`` below: the world's changed files
+  are drawn, never the copies loaded before, 10 Dec 2026), named in the answer's ``reloaded``, then applies the checked
+  patch and the device rule
   (``blender_scene.apply``, with the session op's sample bound ``max_samples``), renders the patched frame range (the file's current frame alone when the patch names no
   range) to ``<out>/frame_####`` with ``bpy.ops.render.render(animation=True)``, restores the scene
   (``Undo.restore``) whatever happened, and answers ``{"seq", "ok": true, "files", "engine", "gpu", "render_s"}`` or
@@ -175,6 +178,7 @@ def render_one(bpy, message: dict, compute: str) -> dict:
         patch = blender_scene.validate_patch(message.get("patch") or {}, compute=compute, max_samples=max_samples)
         out = message["out"]
         os.makedirs(out, exist_ok=True)
+        reloaded = reload_files(bpy, message.get("reload"))   # a writer's render draws the files it just brought
         if message.get("script"):
             run_script(str(message["script"]))
         undo = blender_scene.apply(bpy, patch, compute, max_samples)
@@ -197,6 +201,7 @@ def render_one(bpy, message: dict, compute: str) -> dict:
         if refusal:
             return {"seq": seq, "ok": False, "error": refusal, "fatal": True}
         return {"seq": seq, "ok": True, "files": sorted(os.listdir(out)), "engine": engine,
+                **({"reloaded": reloaded} if reloaded else {}),
                 "gpu": blender_scene.gpu_libraries(), "render_s": round(time.monotonic() - started, 3), "facts": facts}
     except Exception as error:  # noqa: BLE001 - every failure is this call's answer, and the scene was restored
         return {"seq": seq, "ok": False, "error": f"{type(error).__name__}: {str(error)[:1500]}", "fatal": False}
