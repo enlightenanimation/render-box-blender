@@ -56,4 +56,5 @@ if not (red.get("ok") and blue.get("ok")):
 a, b = mean(ROOT + "/r1/frame_0001.png"), mean(ROOT + "/r2/frame_0001.png")
 if not (a[0] > a[2] and b[2] > b[0]) or not blue.get("reloaded"):
     sys.exit(f"the session render did not draw the reloaded file: {a} -> {b}, reloaded {blue.get('reloaded')}")
-print("session reload", [round(v, 3) for v in a], "->", [round(v, 3) for v in b], blue["reloaded"])
+print("session reload: mean rgb red", [round(v, 3) for v in a], "then blue", [round(v, 3) for v in b], "reloaded",
+      blue["reloaded"], "persistent data held")
