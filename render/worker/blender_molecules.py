@@ -13,8 +13,9 @@ Then ``molecule_check.check`` reads each file on its own and compares atoms, ele
 object's mesh. A covalent bond the file declares that the import left out (an mmCIF's disulfides: Molecular Nodes
 520.3.0 reads an mmCIF's bonds from residue templates only) is added to the mesh as a single bond and the file checked
 again; ``added_bonds`` counts them. ``out/molecules.json`` (``render.molecules.v1``) records every file's sha256 and
-checks. A failed blocker ends Blender with the scene rule's exit code before any frame renders (``MOLECULE_MISMATCH``
-in the log).
+checks. A failed blocker ends Blender with the scene rule's exit code before any frame renders, and names
+``MOLECULE_MISMATCH`` in the op's notes (``op/notes.json`` under ``RENDER_OP_RUN``, ``note_refusal``), which the worker
+answers the call with as a refusal by name, not ``OP_FAILED``.
 
 Run as ``blender -b [file.blend] --python blender_molecules.py [--python script.py] ... -- --molecules '<json list>'
 --molnodes <folder>``: Blender's own Python. ``molecule_args`` is pure so the contract tests run it without Blender.
@@ -33,6 +34,28 @@ OUT = os.path.join("out", "molecules.json")
 SCHEMA = "render.molecules.v1"
 #: The style every molecule loads in; the call's script adds others (``Molecule.add_style``).
 STYLE = "spheres"
+
+
+#: The code a failed blocker refuses the call with (``render_worker.OP_REFUSALS``).
+MISMATCH = "MOLECULE_MISMATCH"
+
+
+def note_refusal(message: str, folder: str | None) -> None:
+    """``MOLECULE_MISMATCH`` and its message in the op's notes (``RENDER_OP_RUN``), kept beside any note already there:
+    the worker makes the failed call that code, as ``mocap.py`` and ``physics.py`` do. Pure, so the contract tests run
+    it without Blender."""
+    if not folder or not os.path.isdir(folder):
+        return
+    path = os.path.join(folder, "notes.json")
+    try:
+        with open(path) as handle:
+            notes = json.load(handle)
+    except (OSError, ValueError):
+        notes = {}
+    notes = notes if isinstance(notes, dict) else {}
+    notes.update({"refused": MISMATCH, "message": message[:300]})
+    with open(path, "w") as handle:
+        json.dump(notes, handle, sort_keys=True)
 
 
 def molecule_args(argv: list[str]) -> tuple[list[str], str | None]:
@@ -129,7 +152,8 @@ def main() -> None:
         named = "; ".join(f"{e['file']}: " + ", ".join(f"{k} ({c['detail']})" for k, c in e["checks"].items()
                                                          if not c["ok"] and c["severity"] == "blocker")
                           for e in bad)
-        raise RuntimeError(f"MOLECULE_MISMATCH: {named}")
+        note_refusal(f"a molecule does not match its file: {named}", os.environ.get("RENDER_OP_RUN"))
+        raise RuntimeError(f"{MISMATCH}: {named}")
 
 
 if __name__ == "__main__":
