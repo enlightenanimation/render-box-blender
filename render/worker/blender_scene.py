@@ -32,6 +32,8 @@ try:   # imported as part of the engine (its tests)
         ENGINES,
         EXIT_CODE,
         ENGINE_NEEDS_GPU,
+        EEVEE,
+        EEVEE_UNAVAILABLE,
         GPU_UNAVAILABLE,
         OPTIX_UNAVAILABLE,
         TARGET_MISSING,
@@ -43,6 +45,7 @@ try:   # imported as part of the engine (its tests)
         validate_patch,
         gpu_libraries,
         nvidia_gpu_present,
+        machine_refusal,
         gpu_check)
 except ImportError:   # run by path inside Blender: scene_rule.py sits in this file's folder
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -52,6 +55,8 @@ except ImportError:   # run by path inside Blender: scene_rule.py sits in this f
         ENGINES,
         EXIT_CODE,
         ENGINE_NEEDS_GPU,
+        EEVEE,
+        EEVEE_UNAVAILABLE,
         GPU_UNAVAILABLE,
         OPTIX_UNAVAILABLE,
         TARGET_MISSING,
@@ -63,6 +68,7 @@ except ImportError:   # run by path inside Blender: scene_rule.py sits in this f
         validate_patch,
         gpu_libraries,
         nvidia_gpu_present,
+        machine_refusal,
         gpu_check)
 
 
@@ -110,9 +116,11 @@ def _optix_if_listed(bpy: Any, scene: Any, undo: Undo) -> str | None:
 
 def configure_device(bpy: Any, scene: Any, compute: str, undo: Undo) -> None:
     """The device rule for the scene's current engine (see the module docstring)."""
-    if scene.render.engine not in COMPUTE_ENGINES[compute]:
-        raise RuntimeError(f"{ENGINE_NEEDS_GPU}: the file renders with {scene.render.engine}, which is not rendered "
-                           f"here; send engine {' or '.join(COMPUTE_ENGINES[compute])}")
+    refusal = machine_refusal(compute, scene.render.engine)
+    if refusal:
+        raise RuntimeError(refusal)
+    if scene.render.engine == EEVEE:
+        print("BLENDER_DEVICE EEVEE", flush=True)
     if scene.render.engine != "CYCLES":
         return
     if compute == "cpu":
@@ -151,11 +159,16 @@ def apply(bpy: Any, patch: Mapping[str, Any], compute: str, max_samples: int = M
     undo = Undo()
     try:
         if "engine" in patch:
-            undo.set(scene.render, "engine", patch["engine"])
+            try:
+                undo.set(scene.render, "engine", patch["engine"])
+            except TypeError as error:   # this Blender's engine list has no such id
+                if patch["engine"] != EEVEE:
+                    raise
+                raise RuntimeError(f"{EEVEE_UNAVAILABLE}: this Blender has no EEVEE engine: {error}") from None
         if "samples" in patch:
             if scene.render.engine == "CYCLES":
                 undo.set(scene.cycles, "samples", patch["samples"])
-            elif scene.render.engine == "BLENDER_EEVEE":
+            elif scene.render.engine == EEVEE:
                 undo.set(scene.eevee, "taa_render_samples", patch["samples"])
         if scene.render.engine == "CYCLES" and scene.cycles.samples > max_samples:
             raise RuntimeError(f"{TOO_MANY_SAMPLES}: the file asks {scene.cycles.samples} Cycles samples; this op "
@@ -217,14 +230,41 @@ def _arguments(argv: list[str]) -> tuple[str, dict[str, Any]]:
     return compute, validate_patch(patch, compute=compute)
 
 
+def eevee_starts(bpy: Any) -> str | None:
+    """EEVEE proved on this machine before the call's frames: one 64 x 64 frame of the scene as it stands, one sample,
+    written nowhere. None when it drew through NVIDIA's driver; otherwise the ``EEVEE_UNAVAILABLE`` refusal. The frame
+    also compiles the scene's shaders, which the call's first frame would have paid for."""
+    scene = bpy.context.scene
+    undo = Undo()
+    try:
+        undo.set(scene.render, "resolution_x", 64)
+        undo.set(scene.render, "resolution_y", 64)
+        undo.set(scene.render, "resolution_percentage", 100)
+        undo.set(scene.eevee, "taa_render_samples", 1)
+        bpy.ops.render.render(write_still=False)
+    except Exception as error:   # no GPU context, a driver fault, a missing engine setting
+        return (f"{EEVEE_UNAVAILABLE}: EEVEE could not render on this machine: {type(error).__name__}: "
+                f"{str(error)[:400]}; no Cycles frame takes its place")
+    finally:
+        undo.restore()
+    return gpu_check("cpu", EEVEE)
+
+
 def main() -> None:
-    """The one-shot form: apply the patch and the device rule, and watch the first frame's backend."""
+    """The one-shot form: apply the patch and the device rule, prove EEVEE when it is the engine, and watch the first
+    frame's backend."""
     import bpy  # noqa: PLC0415 - Blender's own module, present only inside Blender
 
     compute, patch = _arguments(sys.argv)
     apply(bpy, patch, compute)
     engine = bpy.context.scene.render.engine
     print(f"BLENDER_PATCH {json.dumps(sorted(patch))} engine {engine} compute {compute}", flush=True)
+    if engine == EEVEE:
+        refusal = eevee_starts(bpy)
+        if refusal:
+            print(refusal, flush=True)
+            sys.stdout.flush()
+            os._exit(EXIT_CODE)
 
     def after_frame(*_args: Any) -> None:
         refusal = gpu_check(compute, engine)

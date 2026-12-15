@@ -17,6 +17,14 @@ checks. A failed blocker ends Blender with the scene rule's exit code before any
 ``MOLECULE_MISMATCH`` in the op's notes (``op/notes.json`` under ``RENDER_OP_RUN``, ``note_refusal``), which the worker
 answers the call with as a refusal by name, not ``OP_FAILED``.
 
+A trajectory (``.extxyz`` or ``.xyz``: ``chem.run``'s ``traj.extxyz``, or any MD frames) needs no Molecular Nodes:
+``molecule_check.read_extxyz`` reads every frame, ``unwrap`` takes each step as the atom's nearest periodic image
+through the frame's own ``Lattice`` (so an atom leaving the box keeps moving, never jumps across it), and the atoms
+become one mesh named after the file (an ``atomic_number`` attribute, 0.1 Blender units an Angstrom) with a shape key a
+frame, keyed to play frame 1, 2, 3 ... of the scene; the call's script draws it (a Geometry Nodes instance on points,
+or ``mn``'s styles on a Molecular Nodes copy). ``molecule_check.check_trajectory`` reads every shape key back against
+the unwrapped file before anything renders.
+
 Run as ``blender -b [file.blend] --python blender_molecules.py [--python script.py] ... -- --molecules '<json list>'
 --molnodes <folder>``: Blender's own Python. ``molecule_args`` is pure so the contract tests run it without Blender.
 """
@@ -113,17 +121,66 @@ def main() -> None:
     files, root = molecule_args(sys.argv)
     if not files:
         return
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import molecule_check  # noqa: PLC0415 - beside this file
+
+    started = time.time()
+    entries = [load_trajectory(bpy, np, molecule_check, path) for path in files
+               if path.lower().endswith(molecule_check.TRAJECTORY_SUFFIXES)]
+    files = [path for path in files if not path.lower().endswith(molecule_check.TRAJECTORY_SUFFIXES)]
+    if files:
+        entries += load_structures(bpy, np, molecule_check, files, root)
+    finish(bpy, entries, started)
+
+
+def load_trajectory(bpy: Any, np: Any, molecule_check: Any, path: str) -> dict[str, Any]:
+    """One trajectory as a point mesh with a shape key a frame, each frame's key at 1 on its own scene frame only."""
+    loaded = time.time()
+    frames = molecule_check.read_extxyz(Path(path).read_text(errors="replace"))
+    pos, _ = molecule_check.unwrap(frames)
+    scale = molecule_check.WORLD_SCALE
+    name = os.path.basename(path)
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata((pos[0] * scale).tolist(), [], [])
+    attr = mesh.attributes.new("atomic_number", "INT", "POINT")
+    attr.data.foreach_set("value", [molecule_check.ATOMIC_NUMBER.get(e, 0) for e in frames[0].elements])
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    obj.shape_key_add(name="Basis", from_mix=False)
+    for t in range(len(pos)):
+        key = obj.shape_key_add(name=f"frame_{t + 1:05d}", from_mix=False)
+        key.data.foreach_set("co", (pos[t] * scale).ravel())
+        for frame, value in ((t, 0.0), (t + 1, 1.0), (t + 2, 0.0)):
+            if frame >= 1:
+                key.value = value
+                key.keyframe_insert("value", frame=frame)
+    scene = bpy.context.scene
+    scene.frame_end = max(scene.frame_end, len(pos))
+    keys = obj.data.shape_keys.key_blocks[1:]
+    back = np.empty((len(keys), len(mesh.vertices) * 3), dtype=np.float64)
+    for t, key in enumerate(keys):
+        key.data.foreach_get("co", back[t])
+    entry = molecule_check.check_trajectory(Path(path), {"object": obj.name, "frames": back.reshape(len(keys), -1, 3),
+                                                         "atomic_numbers": [molecule_check.ATOMIC_NUMBER.get(e, 0)
+                                                                            for e in frames[0].elements]})
+    entry.pop("missing_declared")
+    entry["added_bonds"] = 0
+    entry["load_s"] = round(time.time() - loaded, 3)
+    print(f"BLENDER_MOLECULES {obj.name} {entry['frames']} frames of {entry['atoms']['scene']} atoms "
+          f"({entry['boundary_crossings']} boundary crossings unwrapped) {'ok' if entry['ok'] else 'MISMATCH'}", flush=True)
+    return entry
+
+
+def load_structures(bpy: Any, np: Any, molecule_check: Any, files: list[str], root: str | None) -> list[dict[str, Any]]:
+    """Each structure file through Molecular Nodes, checked against the file (and its missing declared bonds added)."""
     if not root or not os.path.isfile(os.path.join(root, "extensions", "user_default", "molecularnodes",
                                                    "blender_manifest.toml")):
         raise RuntimeError(f"NOT_IN_IMAGE: this image carries no Molecular Nodes at {root}")
     for folder in reversed(mn_paths(root)):
         if folder not in sys.path:
             sys.path.insert(0, folder)
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import molecule_check  # noqa: PLC0415 - beside this file
     import molecularnodes as mn  # noqa: PLC0415 - the image's extension, put on sys.path above
 
-    started = time.time()
     mn.register()
     entries = []
     for path in files:
@@ -141,6 +198,11 @@ def main() -> None:
         entries.append(entry)
         print(f"BLENDER_MOLECULES {obj.name} {entry['atoms']['scene']} atoms {entry['bonds']['scene']} bonds "
               f"({entry['added_bonds']} added) {'ok' if entry['ok'] else 'MISMATCH'}", flush=True)
+    return entries
+
+
+def finish(bpy: Any, entries: list[dict[str, Any]], started: float) -> None:
+    """``out/molecules.json`` for every file, then a refusal by name if any blocker failed."""
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     if os.path.exists(OUT):
         raise RuntimeError("out/molecules.json is already there: an input may not claim an output's name")

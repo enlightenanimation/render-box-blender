@@ -613,6 +613,73 @@ def build_previs(doc, out: str, tier: str, render: str, samples: int, extra: set
 
 # -- matte -------------------------------------------------------------------------------------------------------------
 
+def import_geometry(path: str, names) -> list:
+    """The meshes a layer's geometry file adds, appended beside the scene (all of them, or the ones ``names`` lists)."""
+    before = set(bpy.data.objects)
+    suffix = os.path.splitext(path)[1].lower()
+    if suffix == ".blend":
+        with bpy.data.libraries.load(os.path.abspath(path), link=False) as (src, dst):
+            dst.objects = [n for n in src.objects if names is None or n in names]
+        for obj in dst.objects:
+            if obj is not None:
+                bpy.context.scene.collection.objects.link(obj)
+    elif suffix in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=os.path.abspath(path))
+    else:
+        bpy.ops.wm.obj_import(filepath=os.path.abspath(path))
+    bpy.context.view_layer.update()
+    found = [o for o in bpy.data.objects if o not in before and o.type == "MESH" and len(o.data.polygons)]
+    if names is not None:
+        missing = sorted(set(names) - {o.name for o in found})
+        if missing:
+            stop("GEOMETRY_OBJECT", f"{os.path.basename(path)} has no mesh named {missing[0]}")
+        found = [o for o in found if o.name in names]
+    if not found:
+        stop("GEOMETRY_EMPTY", f"{os.path.basename(path)} holds no mesh with faces")
+    return found
+
+
+def project_layer(scene, cam, layer, mat) -> dict:
+    """A painting projected from the projection camera onto the layer's own geometry, in one pass: every face corner
+    gets the place its point lands in the camera's frame as its UV (a camera projection baked into a UV map named
+    ``projection``, so it holds when the camera later moves), and the painting is shown as painted. Returns what the
+    check reads: the share of the geometry's points inside the camera's view and the share of its area the camera
+    sees at a grazing angle (under about 15 degrees), where the painting smears."""
+    meshes = import_geometry(layer["geometry"], layer.get("objects"))
+    eye = cam.matrix_world.translation
+    inside = total = 0
+    grazing = area = 0.0
+    for obj in meshes:
+        link(obj, "01_SET")
+        mesh = obj.data
+        uvs = mesh.uv_layers.new(name="projection")
+        mesh.uv_layers.active = uvs
+        uvs.active_render = True
+        world = obj.matrix_world
+        normals = world.to_3x3().inverted_safe().transposed()
+        points = [world @ v.co for v in mesh.vertices]
+        seen = [world_to_camera_view(scene, cam, p) for p in points]
+        for poly in mesh.polygons:
+            for li in poly.loop_indices:
+                s = seen[mesh.loops[li].vertex_index]
+                uvs.data[li].uv = (s.x, s.y)
+            centre = world @ poly.center
+            n = (normals @ poly.normal).normalized()
+            look = (eye - centre).normalized()
+            a = poly.area * world.median_scale ** 2
+            area += a
+            if abs(n.dot(look)) < 0.26:
+                grazing += a
+        for s in seen:
+            total += 1
+            inside += int(s.z > 0 and 0 <= s.x <= 1 and 0 <= s.y <= 1)
+        mesh.materials.clear()
+        mesh.materials.append(mat)
+        obj.name = f"LAYER_{layer['id']}_{obj.name}"
+    return {"objects": len(meshes), "points": total, "in_view": round(inside / total, 4) if total else 0.0,
+            "grazing": round(grazing / area, 4) if area else 0.0}
+
+
 def build_matte(doc, out: str, tier: str, render: str, samples: int, extra: set) -> dict:
     scene = reset(doc["resolution"], 24)
     w, h = doc["resolution"]
@@ -631,8 +698,14 @@ def build_matte(doc, out: str, tier: str, render: str, samples: int, extra: set)
     forward = rot @ Vector((0, 0, -1))
     atmos = doc.get("atmosphere")
     cards = {}
+    projected = {}
     for layer in sorted(doc["layers"], key=lambda la: -la["depth_m"]):
         d = layer["depth_m"]
+        if layer.get("geometry"):
+            haze = 1 - math.exp(-atmos["density"] * d) if atmos else 0.0
+            projected[layer["id"]] = project_layer(scene, cam, layer, image_material(
+                f"MAT_{layer['id']}", layer["image"], atmos["color"] if atmos else None, haze, emit=True))
+            continue
         width = d * c["sensor_mm"] / c["focal_mm"]
         bpy.ops.mesh.primitive_plane_add(size=1)
         card = link(bpy.context.object, "01_SET")
@@ -667,7 +740,7 @@ def build_matte(doc, out: str, tier: str, render: str, samples: int, extra: set)
     bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(os.path.join(out, "matte.blend")), compress=True)
     if render != "none":
         render_frame(scene, os.path.join(out, "matte.png"))
-    layers = {}
+    layers = {lid: {"projected": facts} for lid, facts in projected.items()}
     for lid, card in cards.items():
         corners = [card.matrix_world @ Vector(p) for p in ((-0.5, -0.5, 0), (0.5, -0.5, 0), (0.5, 0.5, 0), (-0.5, 0.5, 0))]
         layers[lid] = {"quad": [uv(scene, cam, p) for p in corners]}

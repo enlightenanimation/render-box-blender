@@ -198,7 +198,14 @@ def render_one(bpy, message: dict, compute: str) -> dict:
                 raise RuntimeError(f"OUTPUT_SLOTS_EXCEEDED: {frames} frames do not fit the call's "
                                    f"{message.get('max_frames')} output slots")
             undo.set(scene.render, "filepath", os.path.join(out, "frame_####"))
-            bpy.ops.render.render(animation=True)
+            try:
+                bpy.ops.render.render(animation=True)
+            except Exception as error:   # EEVEE that cannot start is named, and the session ends: never a Cycles frame
+                if engine != blender_scene.EEVEE:
+                    raise
+                return {"seq": seq, "ok": False, "fatal": True,
+                        "error": f"{blender_scene.EEVEE_UNAVAILABLE}: EEVEE could not render on this machine: "
+                                 f"{type(error).__name__}: {str(error)[:400]}; no Cycles frame takes its place"}
             RESYNC.clear()
             facts = facts_of(bpy)   # the scene as it rendered, its patch still on
         finally:
