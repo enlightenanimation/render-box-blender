@@ -1,0 +1,15 @@
+# Render Box's CI step: put these files into the job's Render Box checkout, each one checked against the checkout's
+# render/blender_files.json, and leave a copy that `render setup` reads instead of downloading (RENDER_BLENDER_FILES_FROM).
+name: render-box-blender files
+description: Puts Render Box's Blender files (GPL-3.0-or-later) into a Render Box checkout, checked file by file.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        copy="$RUNNER_TEMP/render-box-blender"
+        rm -rf "$copy" && mkdir -p "$copy" && cp -R "$GITHUB_ACTION_PATH/." "$copy/"
+        echo "RENDER_BLENDER_FILES_FROM=$copy" >> "$GITHUB_ENV"
+        py="$(command -v python3 || command -v python)"
+        "$py" "$GITHUB_WORKSPACE/render/blender_files.py" all --from "$copy" --root "$GITHUB_WORKSPACE"
