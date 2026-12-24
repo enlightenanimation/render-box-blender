@@ -47,3 +47,10 @@ The layout mirrors Render Box's: `render/worker/blender_scene.py` here goes to `
 `action.yml` lets Render Box's own CI put these files into its checkout, each one checked the same way.
 
 This repository is an export: nobody edits it by hand, and a fix is made in Render Box's source and exported again.
+
+## Superdirector Documentation & Links
+
+- [MCP Setup & Tool Index](https://superdirector.app/docs/mcp)
+- [Generative Media Docs](https://superdirector.app/docs/generative)
+- [Cloud Render Box](https://superdirector.app/render)
+- [Official Facts & Pricing](https://superdirector.app/facts)
