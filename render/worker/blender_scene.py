@@ -177,6 +177,9 @@ def apply(bpy: Any, patch: Mapping[str, Any], compute: str, max_samples: int = M
             undo.set(scene.cycles, "use_denoising", patch["denoise"])
             if patch["denoise"]:
                 undo.set(scene.cycles, "denoiser", "OPENIMAGEDENOISE")
+        if "noise_limit" in patch and scene.render.engine == "CYCLES":  # samples then says the most a pixel takes
+            undo.set(scene.cycles, "use_adaptive_sampling", True)
+            undo.set(scene.cycles, "adaptive_threshold", patch["noise_limit"])
         if "frame_start" in patch:
             undo.set(scene, "frame_start", patch["frame_start"])
             undo.set(scene, "frame_end", patch["frame_end"])
@@ -250,9 +253,43 @@ def eevee_starts(bpy: Any) -> str | None:
     return gpu_check("cpu", EEVEE)
 
 
+#: A run stops keeping its scene when less than this share of the machine's memory is left after a frame.
+KEEP_MEMORY_FREE = 0.35
+
+
+def memory_free() -> float:
+    """The share of the machine's memory still available (Linux ``/proc/meminfo``); 1.0 where there is none."""
+    try:
+        with open("/proc/meminfo") as handle:
+            rows = dict(line.split(":", 1) for line in handle)
+        return int(rows["MemAvailable"].split()[0]) / max(1, int(rows["MemTotal"].split()[0]))
+    except (OSError, ValueError, KeyError, IndexError):
+        return 1.0
+
+
+def keep_between_frames(scene: Any, handlers: Any) -> bool:
+    """A Cycles run of several frames on CPU keeps its scene from one frame to the next, so what stands still is exported
+    and its search tree built once; what moved is synced again, to the same pixels (measured on CPU; not on a GPU, so
+    not there). Turned off for the frames left when memory runs short."""
+    if (scene.render.engine != "CYCLES" or scene.cycles.device != "CPU" or scene.frame_end <= scene.frame_start
+            or scene.render.use_persistent_data):
+        return False
+    scene.render.use_persistent_data = True
+
+    def watch(*_args: Any) -> None:
+        if memory_free() < KEEP_MEMORY_FREE:
+            scene.render.use_persistent_data = False
+            handlers.render_write.remove(watch)
+            print("BLENDER_KEEP off: memory is short, each frame loads the scene anew", flush=True)
+
+    handlers.render_write.append(watch)
+    print("BLENDER_KEEP on: the scene stays loaded between frames", flush=True)
+    return True
+
+
 def main() -> None:
-    """The one-shot form: apply the patch and the device rule, prove EEVEE when it is the engine, and watch the first
-    frame's backend."""
+    """The one-shot form: apply the patch and the device rule, prove EEVEE when it is the engine, keep the scene between
+    a run's frames, and watch the first frame's backend."""
     import bpy  # noqa: PLC0415 - Blender's own module, present only inside Blender
 
     compute, patch = _arguments(sys.argv)
@@ -275,6 +312,7 @@ def main() -> None:
         bpy.app.handlers.render_post.remove(after_frame)
 
     bpy.app.handlers.render_post.append(after_frame)
+    keep_between_frames(bpy.context.scene, bpy.app.handlers)
 
 
 if __name__ == "__main__":

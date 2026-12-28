@@ -1,4 +1,4 @@
-"""The bake's check that a session render draws a changed file (Bell, 10 Dec 2026: a world writer's render loads the
+"""The bake's check that a session render draws a changed file (10 Dec 2026: a world writer's render loads the
 head's changed files before it draws). Run in the image's Blender, ``blender -b --factory-startup --python
 session_reload_check.py -- <folder>``: ``session_blender.render_one`` draws a plane textured from ``<folder>/tex.png``
 red, then, after the file turns blue on disk and the call names it in ``reload``, blue, and names the image it

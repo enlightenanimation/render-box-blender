@@ -27,12 +27,16 @@ import json
 import os
 import sys
 import time
+import zlib
 
 import addon_utils  # noqa: E402 - Blender's own module
 import bpy  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import numpy as np  # noqa: E402
+
 import human_cast  # noqa: E402
+import person_look  # noqa: E402
 
 PACKAGE = "bl_ext.user_default.mpfb"
 
@@ -83,6 +87,116 @@ def stray_objects(basemesh, rig, ObjectService) -> list[str]:
     return sorted(obj.name for obj in bpy.context.scene.objects if obj.name not in figure)
 
 
+#: ``tuck_footwear``: how near a garment's surface a shoe or sock vertex counts as under it, and how far from the
+#: garment's own open edge (the hem) it must be, in metres.
+UNDER_M, HEM_M = 0.03, 0.015
+
+
+#: ``tuck_socks``: how far the sock's row just under a shoe's opening goes in (m), where the shoe bends at the toes and ankle.
+SOCK_IN_M = 0.008
+
+
+def tuck_socks(shoe) -> int:
+    """Hides the part of a sock its own shoe covers, and draws the row beside what shows inwards: a walking foot bends the two
+    apart, and white cloth came through the laces. A shoe's sewn pieces are one object; a sock is the piece that stands
+    higher than the piece round it. How many vertices are hidden."""
+    from mathutils.bvhtree import BVHTree  # noqa: PLC0415
+
+    mesh, piece = shoe.data, list(range(len(shoe.data.vertices)))
+
+    def of(i: int) -> int:
+        while piece[i] != i:
+            piece[i] = piece[piece[i]]
+            i = piece[i]
+        return i
+
+    for e in mesh.edges:
+        piece[of(e.vertices[0])] = of(e.vertices[1])
+    points = [v.co.copy() for v in mesh.vertices]
+    top = {}
+    for i, co in enumerate(points):
+        top[of(i)] = max(top.get(of(i), -1.0), (shoe.matrix_world @ co).z)
+    faces, under = {}, set()
+    for f in mesh.polygons:
+        faces.setdefault(of(f.vertices[0]), []).append(tuple(f.vertices))
+    trees = {k: BVHTree.FromPolygons(points, rows) for k, rows in faces.items()}
+    for v in mesh.vertices:
+        for k, tree in trees.items():
+            if top[k] < top[of(v.index)] - 0.02 and tree.ray_cast(v.co, v.normal, UNDER_M)[0] is not None:
+                under.add(v.index)
+    beside = {i: set() for i in under}
+    for e in mesh.edges:
+        a, b = e.vertices
+        if a in under:
+            beside[a].add(b)
+        if b in under:
+            beside[b].add(a)
+    gone = [i for i in under if beside[i] <= under]
+    moves = {i: -SOCK_IN_M * mesh.vertices[i].normal for i in under}
+    for block in [mesh.vertices, *(k.data for k in (mesh.shape_keys.key_blocks if mesh.shape_keys else ()))]:
+        for i, move in moves.items():
+            block[i].co = block[i].co + move
+    if gone:
+        group = shoe.vertex_groups.new(name="in_the_shoe")
+        group.add(gone, 1.0, "REPLACE")
+        mask = shoe.modifiers.new("In the shoe", "MASK")
+        mask.vertex_group, mask.invert_vertex_group = group.name, True
+        shoe.modifiers.move(len(shoe.modifiers) - 1, 0)
+    return len(gone)
+
+
+def tuck_footwear(pieces: list, height: float) -> int:
+    """Hides the part of each shoe (the pack's come with socks) that another garment covers, with a Mask modifier; how
+    many vertices. The body's own masks hide skin under cloth, but nothing hid a sock under a trouser leg, and it came
+    through at the ankle. A vertex beside one that shows is kept, so no gap opens at the hem."""
+    import bmesh  # noqa: PLC0415
+    from mathutils.bvhtree import BVHTree  # noqa: PLC0415
+    from mathutils.kdtree import KDTree  # noqa: PLC0415
+
+    def low(o) -> bool:
+        return max((o.matrix_world @ v.co).z for v in o.data.vertices) < 0.25 * height
+
+    hidden = 0
+    shoes = [o for o in pieces if low(o)]
+    for shoe in shoes:
+        hidden += tuck_socks(shoe)
+        under = set()
+        for cloth in pieces:
+            if cloth in shoes:
+                continue
+            bm = bmesh.new()
+            bm.from_mesh(cloth.data)
+            bm.transform(cloth.matrix_world)
+            tree = BVHTree.FromBMesh(bm)
+            hem = [v.co.copy() for v in bm.verts if v.is_boundary]
+            edge = KDTree(len(hem))
+            for i, co in enumerate(hem):
+                edge.insert(co, i)
+            edge.balance()
+            for v in shoe.data.vertices:
+                near = tree.find_nearest(shoe.matrix_world @ v.co, UNDER_M)
+                if near[0] is not None and (not hem or edge.find(near[0])[2] > HEM_M):
+                    under.add(v.index)
+            bm.free()
+        beside = {i: set() for i in under}
+        for e in shoe.data.edges:
+            a, b = e.vertices
+            if a in under:
+                beside[a].add(b)
+            if b in under:
+                beside[b].add(a)
+        gone = [i for i in under if beside[i] <= under]
+        if not gone:
+            continue
+        group = shoe.vertex_groups.new(name="under_garment")
+        group.add(gone, 1.0, "REPLACE")
+        mask = shoe.modifiers.new("Under garment", "MASK")
+        mask.vertex_group, mask.invert_vertex_group = group.name, True
+        shoe.modifiers.move(len(shoe.modifiers) - 1, 0)
+        hidden += len(gone)
+    return hidden
+
+
 def build(cast: dict, out: str) -> dict:
     HumanService = service("humanservice", "HumanService")
     AssetService = service("assetservice", "AssetService")
@@ -114,6 +228,21 @@ def build(cast: dict, out: str) -> dict:
                                      material_type="GAMEENGINE")
     FaceService.load_targets(basemesh, load_microsoft_visemes=False, load_meta_visemes=False, load_arkit_faceunits=True)
     FaceService.interpolate_targets(basemesh)
+    hair_name = str(cast["hair"] or "").rsplit(".", 1)[0]
+    for obj in [basemesh, *(c for c in rig.children_recursive if c.type == "MESH" and c != basemesh)]:
+        keys = obj.data.shape_keys
+        if not keys or "browInnerUp" not in keys.key_blocks:
+            continue
+        blocks = {}
+        for block in keys.key_blocks:
+            co = np.empty(3 * len(block.data), dtype=np.float32)
+            block.data.foreach_get("co", co)
+            blocks["Basis" if block == keys.reference_key else block.name] = co
+        lively = human_cast.lively_face(blocks, bool(hair_name) and obj.name.endswith("." + hair_name))
+        for name, co in lively.items():
+            (keys.reference_key if name == "Basis" else keys.key_blocks[name]).data.foreach_set("co", co)
+        obj.data.vertices.foreach_set("co", lively["Basis"])
+        obj.data.update()
     built_s = time.monotonic() - started
 
     keys = [block.name for block in basemesh.data.shape_keys.key_blocks] if basemesh.data.shape_keys else []
@@ -127,10 +256,16 @@ def build(cast: dict, out: str) -> dict:
     bones = list(rig.data.bones)
     children = [c for c in ObjectService.get_list_of_children(rig) if c.type == "MESH"]
 
+    worn = {name.rsplit(".", 1)[0] for name in cast["clothes"]}
+    tucked = tuck_footwear([c for c in children if c.name.split(".", 1)[-1] in worn], height)
     strays = stray_objects(basemesh, rig, ObjectService)
+    slots = {k: f"{cast['name']}.{str(cast[k]).rsplit('.', 1)[0]}" for k in ("hair", "eyes", "teeth") if cast[k]}
+    look = person_look.dress(basemesh, rig, slots, seed=zlib.crc32(cast["name"].encode()) % 1000)
     blend = os.path.join(out, f"{cast['name']}.blend")
+    bpy.ops.file.pack_all()         # the next call opens this file elsewhere: a linked skin renders magenta there
     bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(blend), compress=True)
 
+    person_look.undress(look["plain"])          # glTF carries the plain materials and no strands
     export_root = ExportService.create_character_copy(basemesh, name_suffix="_export")
     export_basemesh = ObjectService.find_object_of_type_amongst_nearest_relatives(export_root, "Basemesh")
     ExportService.bake_modifiers_remove_helpers(export_basemesh, bake_masks=True, bake_subdiv=False, remove_helpers=True,
@@ -148,7 +283,8 @@ def build(cast: dict, out: str) -> dict:
                    if export_basemesh.data.shape_keys else [])
     return {"schema": human_cast.FACTS_SCHEMA, "name": cast["name"], "cast": cast,
             "height_m": round(height, 4), "joints": len(bones), "deform_joints": sum(1 for b in bones if b.use_deform),
-            "rig": cast["rig"], "stray_objects": strays, "body_vertices": len(basemesh.data.vertices), "meshes": len(children) + 1,
+            "rig": cast["rig"], "stray_objects": strays, "footwear_under_garments": tucked, "look": look["facts"],
+            "body_vertices": len(basemesh.data.vertices), "meshes": len(children) + 1,
             "face": human_cast.face_facts(keys), "glb_face": human_cast.face_facts(export_keys),
             "outputs": [os.path.basename(blend), os.path.basename(glb), "report.json"],
             "blender": bpy.app.version_string, "built_s": round(built_s, 2),
