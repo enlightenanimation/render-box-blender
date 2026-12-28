@@ -62,6 +62,45 @@ def skeleton(rig: bpy.types.Object) -> mc.Skeleton:
     return mc.Skeleton(names=[b.name for b in bones], parents=parents, rest=rest, tails=tails)
 
 
+def soles_of(rig: bpy.types.Object, skel: mc.Skeleton) -> dict:
+    """What each foot stands on: the shoe, sock and skin the picture shows below the ankle, at rest, with its bone weights. A
+    heel can hang more on the calf than on the foot, so a vertex counts from a tenth of its weight on the foot."""
+    graph = bpy.context.evaluated_depsgraph_get()
+    under = {}
+    for side in ("l", "r"):
+        if f"foot_{side}" in skel.names and f"thigh_{side}" in skel.names and f"calf_{side}" in skel.names:
+            queue, mine = [skel.index(f"foot_{side}")], []
+            while queue:
+                mine.append(queue.pop())
+                queue += skel.children(mine[-1])
+            under[side] = mine
+    found = {side: [] for side in under}
+    ankle = {side: float(skel.rest[skel.index(f"foot_{side}")][2, 3]) for side in under}
+    for obj in rig.children_recursive:
+        if obj.type != "MESH" or obj.hide_render or not any(m.type == "ARMATURE" for m in obj.modifiers):
+            continue
+        groups = {g.index: skel.names.index(g.name) for g in obj.vertex_groups if g.name in skel.names}
+        shaped = obj.evaluated_get(graph)
+        mesh = shaped.to_mesh()
+        for v in mesh.vertices:
+            row = {groups[g.group]: g.weight for g in v.groups if g.group in groups and g.weight > 0}
+            total = sum(row.values())
+            for side, mine in under.items():
+                if total > 0 and sum(row.get(b, 0.0) for b in mine) > 0.1 * total:
+                    at = shaped.matrix_world @ v.co
+                    if at.z < ankle[side]:
+                        found[side].append((tuple(at), row))
+        shaped.to_mesh_clear()
+    out = {}
+    for side, rows in found.items():
+        bones = sorted({b for _p, row in rows for b in row})
+        sole = mc.sole_from(np.array([p for p, _row in rows]).reshape(-1, 3),
+                            np.array([[row.get(b, 0.0) for b in bones] for _p, row in rows]).reshape(len(rows), len(bones)), bones)
+        if sole is not None:
+            out[side] = sole
+    return out if len(out) == 2 else {}
+
+
 def fbx_motion(path: str, animation: str | None, fps: float | None) -> mc.Motion:
     """An FBX file's armature, sampled every frame of its action (``animation`` names one when it has several)."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -188,6 +227,7 @@ def main() -> None:
     try:
         bone_map = mc.resolve_map(skel.names, src.names, wanted)
         posed = mc.retarget(src, skel, bone_map)
+        posed.soles = soles_of(rig, skel)
         fidelity = mc.effector_error(src, posed)
         cleaned = mc.cleanup(posed, cleanup_opts)
     except mc.MotionError as error:
@@ -210,6 +250,7 @@ def main() -> None:
              "armature": rig.name, "root_bone": skel.names[posed.root], "bone_map": posed.mapped,
              "unmapped_bones": len(skel.names) - len(posed.mapped), "scale": round(posed.scale, 6),
              "fidelity": fidelity, "cleanup": cleaned, "final": mc.motion_scores(posed),
+             "soles": mc.sole_facts({s: mc.sole_world(posed, s) for s in posed.soles}, posed.fps) if posed.soles else None,
              "outputs": [f"{name}.blend", f"{name}.glb", f"{name}.curves.jsonl", "motion.json", "report.json"],
              "blender": bpy.app.version_string, "total_s": round(time.monotonic() - started, 2)}
     with open(os.path.join(out, "report.json"), "w", encoding="utf-8") as handle:

@@ -69,7 +69,7 @@ def main() -> None:
         return
     root = root or kit.ROOT
     for name in names:
-        if name not in kit.ALL:
+        if name not in kit.EXTENSIONS:
             stop(f"{name} is not in the image's extension set")
         if not os.path.isfile(os.path.join(root, name, "blender_manifest.toml")):
             stop(f"this image does not carry {name} yet: it is unpacked into {root} when the image is made")
@@ -81,18 +81,18 @@ def main() -> None:
     repo.enabled = True
     for name in names:
         errors: list[str] = []
-        # default_set puts the extension in this session's preferences: FLIP Fluids' register() reads its own entry
+        # default_set puts the extension in this session's preferences: a register() may read its own entry
         # there (as Rigify's does; factory startup saves nothing).
         addon_utils.enable(f"bl_ext.{REPOSITORY}.{name}", default_set=True,
                            handle_error=lambda error, errors=errors: errors.append(str(error)))
         if errors or f"bl_ext.{REPOSITORY}.{name}" not in sys.modules:
-            stop(f"{name} {kit.ALL[name].version} did not register in this Blender"
+            stop(f"{name} {kit.EXTENSIONS[name].version} did not register in this Blender"
                  + (f": {errors[0]}" if errors else ""))
         if prove:
-            missing = missing_operators(bpy.ops, kit.ALL[name].operators)
+            missing = missing_operators(bpy.ops, kit.EXTENSIONS[name].operators)
             if missing:
                 stop(f"{name} registered without {', '.join(missing)}")
-        print(f"BLENDER_EXTENSION {name} {kit.ALL[name].version}", flush=True)
+        print(f"BLENDER_EXTENSION {name} {kit.EXTENSIONS[name].version}", flush=True)
 
 
 if __name__ == "__main__":

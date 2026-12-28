@@ -45,9 +45,10 @@ scene on purpose (``save`` then hands back the file that reproduces it).
 
 **Scripts** (8 Dec 2026). A one-shot ``blender.render`` with a script starts Blender, loads the file and runs the
 script before the scene rule; a warm state skips the start and the load. The script runs with ``__name__`` ``"__main__"``
-and its own ``__file__``; a ``SystemExit`` is the call's failure, as its exit code fails a one-shot render. After the
-render, whatever happened, ``Reset.after`` loads the state's file again (``open_mainfile``, no UI, no autoexec), turns
-persistent data back on, removes the app handlers, ``sys.path`` entries and working directory the script left, and
+and its own ``__file__``, and with the ``sys.argv`` of that one-shot render from the ``--`` on (``--compute`` and the
+call's ``--patch``, where a script reads its frame range); a ``SystemExit`` is the call's failure, as its exit code
+fails a one-shot render. After the render, whatever happened, ``Reset.after`` loads the state's file again (``open_mainfile``, no UI, no autoexec), turns
+persistent data back on, puts the app handlers, ``sys.path``, ``sys.argv`` and working directory back, and
 answers ``retire`` when the file could not be loaded again, after ``RECYCLE_CALLS`` scripted calls, or when this
 process has grown ``RECYCLE_GROWTH_BYTES`` since its hello. What a reload does not undo (modules the script imported,
 classes it registered, timers, preferences, a child process it left running) stays in this process until it retires;
@@ -56,7 +57,7 @@ the scene Cycles held, so a scripted call saves Blender's start and its compiled
 
 **Persistent data.** Without ``scene.render.use_persistent_data`` Cycles frees its render session after every render
 and the next call rebuilds the scene: the sync, the BVH, the image upload. A held session and a warm state (both run
-this script; a one-shot render never does) turn it on once, after the load. Cycles then keeps its session in the
+this script; a one-shot render sets it for a run of frames on CPU alone, ``blender_scene.keep_between_frames``) turn it on once, after the load. Cycles then keeps its session in the
 scene's render and on the next render re-syncs only what the dependency graph tagged since; every patch key and
 ``Undo.restore`` sets plain RNA properties (transforms, ``hide_render``, a socket's ``default_value``, the camera, the
 frame range, samples, the device), each of which tags its datablock as the viewport's live render relies on, so an
@@ -113,8 +114,13 @@ RECYCLE_CALLS = 50
 RECYCLE_GROWTH_BYTES = 2 * 1024 ** 3
 
 
-def run_script(path: str) -> None:
-    """The caller's script on the live scene, as ``blender --python <path>`` runs it; ``SystemExit`` is a failure."""
+def run_script(path: str, compute: str, patch: dict) -> None:
+    """The caller's script on the live scene, as ``blender --python <path>`` runs it; ``SystemExit`` is a failure. The
+    arguments after ``--`` are the one-shot render's (``ops_gpu.blender_argv``) and stay until ``Reset.after``, so the
+    handlers the script adds see them too. Until 20 Dec 2026 a script saw this process's own: the eleven film tutorials
+    found no ``--patch``, took their block for frame 1, and joined no film from frames 52 to 57."""
+    sys.argv = [sys.argv[0], "--python", path, "--", "--compute", compute,
+                "--patch", json.dumps(patch, sort_keys=True, separators=(",", ":"))]
     with open(path, "rb") as handle:
         code = compile(handle.read(), path, "exec")
     try:
@@ -138,7 +144,7 @@ class Reset:
     def __init__(self, bpy, file: str) -> None:
         self.file, self.calls, self.base = file, 0, resident_bytes()
         self.handlers = {name: list(value) for name, value in self._handler_lists(bpy)}
-        self.path, self.cwd = list(sys.path), os.getcwd()
+        self.path, self.argv, self.cwd = list(sys.path), list(sys.argv), os.getcwd()
 
     @staticmethod
     def _handler_lists(bpy):
@@ -155,7 +161,7 @@ class Reset:
             for name, value in self._handler_lists(bpy):
                 kept = self.handlers.get(name, [])
                 value[:] = [fn for fn in value if any(fn is k for k in kept)]
-            sys.path[:] = self.path
+            sys.path[:], sys.argv = self.path, list(self.argv)
             os.chdir(self.cwd)
             bpy.ops.wm.open_mainfile(filepath=self.file, load_ui=False, use_scripts=False)
             hold_render_data(bpy)
@@ -180,7 +186,7 @@ def render_one(bpy, message: dict, compute: str) -> dict:
         os.makedirs(out, exist_ok=True)
         reloaded = reload_files(bpy, message.get("reload"))   # a writer's render draws the files it just brought
         if message.get("script"):
-            run_script(str(message["script"]))
+            run_script(str(message["script"]), compute, patch)
         undo = blender_scene.apply(bpy, patch, compute, max_samples)
         try:
             scene = bpy.context.scene
